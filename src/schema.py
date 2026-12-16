@@ -106,14 +106,16 @@ CREATE TABLE IF NOT EXISTS saga_undos (
 TABLES = ("tool_policies", "run_ledger", "environment_freezes", "approval_queue", "saga_undos")
 
 
-def connect(path: str) -> sqlite3.Connection:
-    """Open airlock.db in autocommit mode (transactions are explicit BEGIN IMMEDIATE) and ensure the schema."""
+def connect(path: str, ensure_schema: bool = True) -> sqlite3.Connection:
+    """Open airlock.db in autocommit mode (transactions are explicit BEGIN IMMEDIATE) and ensure the schema.
+    `ensure_schema=False` skips the (idempotent) DDL for hot paths that already ran it once."""
     conn = sqlite3.connect(path, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(DDL)
+    if ensure_schema:
+        conn.executescript(DDL)
     return conn
 
 
