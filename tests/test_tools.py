@@ -125,16 +125,49 @@ def test_insert_that_adds_nothing_registers_no_undo(tool):
 
 
 def test_rowcount_mismatch_rolls_back_and_fails(db):
-    class Flaky(SqlExecuteTool):  # a function whose answer changes between the before-image and the statement
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TRIGGER skip_alice BEFORE UPDATE ON users WHEN OLD.id = 1 BEGIN SELECT RAISE(IGNORE); END")
+    conn.commit()
+    conn.close()
+    with pytest.raises(ToolError, match="sql_rowcount_mismatch"):
+        run(SqlExecuteTool({"prod": db}), "UPDATE users SET plan = 'x' WHERE id <= 3")
+    assert sqlite3.connect(db).execute("SELECT id, plan FROM users ORDER BY id").fetchall() == [
+        (1, "basic"), (2, "basic"), (3, "pro"), (4, "free"), (5, "free")]
+
+
+def test_delete_with_datetime_expression_deletes_the_before_image_row(db):
+    class TickingDatetime(SqlExecuteTool):  # datetime('now') changes between the two evaluations
         def _connect(self, environment, timeout_s):
             conn = super()._connect(environment, timeout_s)
             calls = []
-            conn.create_function("flip", 0, lambda: 0 if calls.append(1) is None and len(calls) > 5 else 1)
+            conn.create_function("datetime", -1, lambda *_: calls.append(1) or str(len(calls)))
             return conn
 
-    with pytest.raises(ToolError, match="sql_rowcount_mismatch"):
-        run(Flaky({"prod": db}), "DELETE FROM users WHERE id > 1 AND flip()")
-    assert count(db) == 5
+    undos = Undos()
+    before = sqlite3.connect(db).execute("SELECT id, email, plan FROM users ORDER BY id").fetchall()
+    result = run(TickingDatetime({"prod": db}),
+                 "DELETE FROM users WHERE id = CAST(datetime('no'||'w') AS INTEGER)", prepare_undo=undos)
+    assert result == {"rowcount": 1} and count(db) == 4
+    after = sqlite3.connect(db).execute("SELECT id, email, plan FROM users ORDER BY id").fetchall()
+    deleted = [row for row in before if row not in after]
+    [(kind, target, payload)] = undos.calls
+    assert (kind, target) == ("sql_restore_rows", "users")
+    assert deleted == [tuple(row[1:]) for row in payload["rows"]] == [(1, "alice@acme.io", "basic")]
+
+
+def test_empty_before_image_skips_the_write_and_returns_zero(tool, db):
+    undos = Undos()
+    assert run(tool, "DELETE FROM users WHERE id = :id", {"id": 999}, prepare_undo=undos) == {"rowcount": 0}
+    assert undos.calls == [] and count(db) == 5
+
+
+def test_reserved_airlock_param_prefix_cannot_collide(tool, db):
+    with pytest.raises(ToolError, match="reserved"):
+        run(tool, "UPDATE users SET plan = :__airlock_rowid_0 WHERE id = :id",
+            {"__airlock_rowid_0": "hacked", "id": 1})
+    with pytest.raises(ToolError, match="reserved"):
+        run(tool, "UPDATE users SET plan = :__airlock_rowid_0 WHERE id = 1", {})
+    assert sqlite3.connect(db).execute("SELECT plan FROM users WHERE id = 1").fetchone() == ("basic",)
 
 
 def test_authorizer_blocks_triggers_and_ddl_inside_the_tool(db):

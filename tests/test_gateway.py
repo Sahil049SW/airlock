@@ -256,6 +256,42 @@ def test_approved_whole_table_delete_runs(world):
     assert world.users() == 0
 
 
+def test_random_view_update_only_touches_the_before_image_row_and_rolls_back(tmp_path):
+    for i in range(30):
+        w = make_world(tmp_path, f"random_view_{i}")
+        w.sql("CREATE VIEW rview AS SELECT (ABS(random()) % 5) + 1 AS id")
+        run_id = f"run_random_{i}"
+        w.airlock.start_run("agent", "task", "trusted", "prod", 100000, run_id=run_id)
+        r = w.airlock.call(run_id, 1, "sql.execute", {
+            "environment": "prod", "sql": "UPDATE users SET plan='hacked' WHERE id = (SELECT id FROM rview)",
+            "params": {}})
+        assert (r.outcome, r.result) == ("succeeded", {"rowcount": 1})
+        [undo] = w.airlock.saga_rows(run_id)
+        before = undo["payload"]["rows"][0]
+        changed = w.sql("SELECT rowid, id, email, plan FROM users WHERE plan = 'hacked'")
+        assert changed == [(before[0], before[1], before[2], "hacked")]
+        rolled = w.airlock.rollback_run(run_id, "ops")
+        assert [x["status"] for x in rolled] == ["applied"]
+        assert w.airlock.saga_rows(run_id)[0]["status"] == "applied"
+        assert w.sql("SELECT rowid, id, email, plan FROM users WHERE id = ?", (before[1],)) == [tuple(before)]
+
+
+def test_id_params_update_and_delete_still_work_and_roll_back(world):
+    before = world.sql("SELECT rowid, id, email, plan FROM users ORDER BY rowid")
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "sql.execute", {
+        "environment": "prod", "sql": "UPDATE users SET plan = :p WHERE id = :id", "params": {"p": "pro", "id": 1}})
+    assert (r.outcome, r.result) == ("succeeded", {"rowcount": 1})
+    d = world.airlock.call(run_id, 2, "sql.execute", {
+        "environment": "prod", "sql": "DELETE FROM users WHERE id = :id", "params": {"id": 2}})
+    assert (d.outcome, d.result) == ("succeeded", {"rowcount": 1})
+    assert world.sql("SELECT plan FROM users WHERE id = 1") == [("pro",)]
+    assert world.sql("SELECT 1 FROM users WHERE id = 2") == []
+    rolled = world.airlock.rollback_run(run_id, "ops")
+    assert [x["status"] for x in rolled] == ["applied", "applied"]
+    assert world.sql("SELECT rowid, id, email, plan FROM users ORDER BY rowid") == before
+
+
 def test_freeze_glob_and_lift(world):
     run_id = start(world)
     world.clock.set(FREEZE_START + 5)

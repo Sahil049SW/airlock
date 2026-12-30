@@ -3,10 +3,14 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Protocol
 
+import sqlglot
+from sqlglot import exp
+
 from src.fakes import FakePaymentsProvider, TicketStore, ToolError, ToolTimeout  # noqa: F401  (re-exported)
 from src.sql_guard import classify_sql, columns_read, derive_before_image_sql, sql_authorizer
 
 SELECT_ROW_LIMIT = 200
+_RESERVED_PARAM_PREFIX = "__airlock_"
 
 
 class Tool(Protocol):
@@ -112,19 +116,24 @@ class SqlExecuteTool:
         }
 
     def _update_or_delete(self, conn, verdict, table: str, sql: str, params: dict, context: SqlContext) -> dict:
+        if any(str(k).startswith(_RESERVED_PARAM_PREFIX) for k in params):
+            raise ToolError(f"params starting with {_RESERVED_PARAM_PREFIX!r} are reserved")
         cur = conn.execute(derive_before_image_sql(verdict), params)  # Airlock's own read: not recorded
         columns = [d[0] for d in cur.description]  # ["__rowid__", ...table columns]
         before = cur.fetchall()
+        if not before:
+            return {"rowcount": 0}
         total = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         limit = context.approved_row_count if context.approved_row_count is not None else context.sql_max_rows
         if limit is not None and len(before) > limit:
             raise BlastRadiusExceeded(len(before))
         if context.approved_row_count is None and total > 1 and len(before) == total:
             raise BlastRadiusExceeded(len(before))
-        cur = conn.execute(sql, params)
+        rewritten, rowid_params = _rewrite_write_sql(sql, [r[0] for r in before])
+        cur = conn.execute(rewritten, {**params, **rowid_params})
         if cur.rowcount != len(before):
             raise ToolError(f"sql_rowcount_mismatch: expected {len(before)} rows, statement changed {cur.rowcount}")
-        if context.prepare_undo and before:
+        if context.prepare_undo:
             context.prepare_undo(
                 "sql_restore_rows", verdict.table.name,
                 {"op": verdict.kind, "columns": columns, "rows": [list(r) for r in before]},
@@ -139,6 +148,17 @@ class SqlExecuteTool:
         if context.prepare_undo and new_rowids:
             context.prepare_undo("sql_delete_rows", name, {"rowids": new_rowids})
         return {"rowcount": rowcount}
+
+
+def _rewrite_write_sql(sql: str, rowids: List[int]) -> tuple[str, Dict[str, int]]:
+    stmt = sqlglot.parse_one(sql, read="sqlite")
+    if any(str(p.this or "").startswith(_RESERVED_PARAM_PREFIX) for p in stmt.find_all(exp.Placeholder)):
+        raise ToolError(f"params starting with {_RESERVED_PARAM_PREFIX!r} are reserved")
+    bindings = {f"{_RESERVED_PARAM_PREFIX}rowid_{i}": rowid for i, rowid in enumerate(rowids)}
+    pred = exp.In(this=exp.column("rowid"),
+                  expressions=[exp.Placeholder(this=name) for name in bindings])
+    stmt.set("where", exp.Where(this=pred))
+    return stmt.sql(dialect="sqlite"), bindings
 
 
 class PaymentsRefundTool:
