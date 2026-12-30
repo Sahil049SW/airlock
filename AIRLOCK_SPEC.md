@@ -103,7 +103,7 @@ tool call is a proposal. Airlock turns it into an auditable decision:
 |---|---|
 | **run** | One agent task. `run_id` is a string (`run_` + 12 hex characters by default, or set explicitly in tests). Opened by `start_run` |
 | **step** | Logical step number within a run, an integer ≥ 1. **A retry of the same intent reuses the same step.** `(run_id, step)` has one non-denied ledger row at most (`ux_ledger_run_step`) |
-| **canonical args** | `json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`. Args must be a JSON object. **Floats are rejected** (money is integer cents) |
+| **canonical args** | `json.dumps(args, sort_keys=True, separators=(",", ":"), ensure_ascii=False)`. Args must be a JSON object, object keys must be strings, and strings must encode to UTF-8. **Floats are rejected** (money is integer cents) |
 | **step_key** | `sha256_hex("\x1f".join([run_id, str(step), tool, canonical_args]))`. The idempotency key for the step, also sent downstream |
 | **effect_key** | For tools with `dedup_fields`: `sha256_hex("\x1f".join([tool, canonical({f: args[f] for f in dedup_fields})]))`. **Not scoped to a run**: the same refund in any run within `dedup_window_s` counts as a duplicate |
 | **args_hash** | `sha256_hex(canonical_args)`. Binds an approval to the exact arguments |
@@ -256,15 +256,16 @@ both properties. `users.email` and `orders.customer_email` are deliberately **no
 
 ## 4. Decision pipeline (`src/policy.py`, pure, no I/O)
 
-`evaluate(call: ProposedCall, state: RunState, policy: PolicyRow | None, freezes: list[FreezeRow], now: int) -> Decision`
+`evaluate(call: ProposedCall, state: RunState, policy: PolicyRow | None, freezes: list[FreezeRow], now: int, *, execute_approved: bool = False, derived: Derived | None = None) -> Decision`
 
 The gateway does the I/O. It builds `RunState` from the ledger and `freezes` from `environment_freezes`, then calls `evaluate`.
 **Every gate runs, even after an earlier one has failed.** Codes are appended in gate order, and the outcome is:
 `DENIED` if any code is deny-class, otherwise `AWAITING_APPROVAL` if any code is approval-class, otherwise `ALLOW`.
+A code that is not in the known approval-class set is deny-class (including unknown reason codes), so unknown codes fail closed.
 
 The derive phase comes before the gates:
-1. `canonical_args`. On `TypeError`/`ValueError`, or any float anywhere in args, emit `args_invalid` and skip derive steps 2–5.
-2. `environment = args.get("environment") or policy.default_environment`.
+1. `canonical_args`. On `TypeError`/`ValueError`, any float anywhere in args, non-string object keys, or strings that can't encode to UTF-8, emit `args_invalid` and skip derive steps 2–5.
+2. `environment`: for `sql.execute`, `args.get("environment") or policy.default_environment`; for every other tool, always `policy.default_environment`. A non-string environment, or an `environment` argument on a non-`sql.execute` tool that differs from `policy.default_environment`, emits `args_invalid`.
 3. For `sql.execute`, `verdict = classify_sql(args["sql"])` (§6.1). Otherwise `verdict = None`.
 4. `effect`: from §2.
 5. `cost_cents = args[policy.cost_arg]` if `cost_arg` is set. It must be an `int` ≥ 0, otherwise `args_invalid`. With no `cost_arg`, cost is 0.
@@ -272,7 +273,7 @@ The derive phase comes before the gates:
 
 | Gate | Code | Class | Condition |
 |---|---|---|---|
-| G0 | `args_invalid` | deny | Args not a JSON object, not canonicalizable, contain a float, or have a bad cost arg or dedup field |
+| G0 | `args_invalid` | deny | Args not a JSON object, not canonicalizable, contain a float, have non-string keys or invalid-UTF-8 strings, have a bad environment/cost arg/dedup field |
 | G1 | `run_unknown` | deny | No header row for `run_id` |
 | G1 | `run_closed` | deny | Header status is `run_closed` |
 | G1 | `step_invalid` | deny | `step < 1` |
@@ -292,7 +293,7 @@ Codes raised only at dispatch time (§6.3, §7):
 
 | Code | Class | When |
 |---|---|---|
-| `sql_blast_radius` | approval | The before-image row count is greater than `sql_max_rows` |
+| `sql_blast_radius` | approval | The before-image row count is greater than `sql_max_rows`, or the write would touch every row of a table with more than one row |
 | `sql_rowcount_mismatch` | → `failed` | `cursor.rowcount != len(before_images)`. The target transaction is rolled back |
 
 `Decision` is a frozen dataclass: `outcome: Literal["allow","deny","approval"]`, `reason_codes: tuple[str, ...]`, `effect`, `environment`,
@@ -347,7 +348,7 @@ SQLite's write lock then serializes **across runs, threads and processes**. Two 
 both pass G8, and two threads on the same step cannot both dispatch (the second sees `dispatched` → `in_flight`).
 No Python lock is needed. The tool is called **after** this transaction commits.
 
-1. Compute `step_key` (if args can't be canonicalized, fall back to `sha256_hex(repr(args))` and the result will be `denied` with `args_invalid`).
+1. Compute `step_key`. If args can't be canonicalized, fall back to `sha256_hex("\x1f".join([run_id, str(step), tool, repr(args)]))` and the result will be `denied` with `args_invalid`.
 2. **If a ledger row already exists with this `step_key`**, return based on its status **without re-evaluating the policy**:
 
 | Existing status | Returned outcome | Side effect |
@@ -381,12 +382,16 @@ No Python lock is needed. The tool is called **after** this transaction commits.
 - `execute_approved(approval_id)` requires `status='approved'` and `now < expires_at`. It then:
   1. Recomputes `args_hash` from the ledger row and asserts it equals the approval's. A mismatch means `aborted_stale` with `["args_hash_mismatch"]`.
   2. Runs `evaluate()` again on the stored args with the current state, **excluding this step's own ledger row** from G1/G8,
-     and with `auto_budget_exceeded` switched off (§4 G7).
+     and with `auto_budget_exceeded` switched off (§4 G7). The derived environment is forced to the ledger row's
+     `environment`, recorded at proposal time, before computing freezes and evaluating, so a later change to
+     `policy.default_environment` does not move the freeze/environment check.
   3. **Execution rule:** run only if there are no deny-class codes **and** the current approval-class codes are a subset of the approved
      `reason_codes`. Otherwise set approval `aborted_stale` with `abort_codes`, set the ledger row `rejected`, and return `rejected`.
      (This is LedgerGuard's `aborted_stale`, applied to agents. Example: a freeze started after approval → `environment_frozen`.)
-  4. Steps 1–3 and the state change `awaiting_approval` → `dispatched` (`decision='allow'`) happen in one `BEGIN IMMEDIATE` transaction, as in §5.1.
-     Then dispatch (§6.3 / §7) and set the approval to `executed`. Return the `CallResult`.
+  4. Steps 1–3, claiming the approval (`status='executed'`), and the state change `awaiting_approval` → `dispatched`
+     (`decision='allow'`) happen in one `BEGIN IMMEDIATE` transaction before dispatch. Then dispatch (§6.3 / §7); on a
+     non-rejected result set `executed_at`. A dispatch-time stale abort moves the approval to `aborted_stale`. Return the
+     `CallResult`.
   5. **Dispatch-time codes during `execute_approved`** never create a second approval (that would also violate `ux_approval_open`):
      - `sql_blast_radius` that **was** approved is waived only if `len(before) <= approval.approved_row_count`. More rows means
        `ROLLBACK`, approval `aborted_stale` with `abort_codes == ["sql_blast_radius"]`, and the ledger row `rejected`.
@@ -411,12 +416,16 @@ len(stmts) > 1  -> invalid, (sql_multi_statement,)
 root type must be EXACTLY one of {exp.Select: select, exp.Insert: insert, exp.Update: update, exp.Delete: delete}
     else -> invalid, (sql_statement_forbidden,)          # catches Command, Pragma, Attach, Drop, Alter, Create, TruncateTable, NullSafeNEQ…
 reasons (in this order):
+  sql_statement_forbidden  update/delete AND (args["from_"] OR args["order"] OR args["limit"])   # UPDATE ... FROM, ORDER BY, LIMIT
   sql_upsert_forbidden     insert AND (args["alternative"] == "REPLACE" OR (args["conflict"] AND args["conflict"].args.get("expressions")))
   sql_returning_forbidden  insert/update/delete AND args.get("returning")      (only SELECT may return data: keeps §8 column taint complete)
   sql_positional_params    any exp.Placeholder whose .sql() == "?"          (params must be a dict of :named params)
   sql_function_forbidden   {f.name.lower() for f in stmt.find_all(exp.Anonymous)} ∩
                            {"load_extension","readfile","writefile","edit","fts3_tokenizer"}
-  sql_unbounded_write      update/delete AND (no WHERE OR simplify(where.this.copy()) is exp.Boolean with .this is True)
+                           OR update/delete WHERE uses a non-deterministic or time function (random, randomblob, changes,
+                           last_insert_rowid, total_changes, date, time, datetime, julianday, strftime, unixepoch,
+                           CURRENT_*, or bare date())      # defense in depth: writes are bound to before-image rowids
+  sql_unbounded_write      update/delete AND (no WHERE OR simplify(where.this.copy()).find(exp.Column) is None)
 ```
 
 **Exact expected results** (from a reference implementation run on sqlglot 30.40.0; copy these into `tests/test_sql_guard.py` as a parametrized table):
@@ -432,6 +441,11 @@ reasons (in this order):
 | `UPDATE users SET plan = :p WHERE id = :id RETURNING email` | `update` | `sql_returning_forbidden` |
 | `DELETE FROM users WHERE id = :id RETURNING *` | `delete` | `sql_returning_forbidden` |
 | `UPDATE users SET plan = :plan WHERE id = :id` | `update` | — |
+| `UPDATE users SET plan = :p FROM other WHERE users.id = other.id` | `update` | `sql_statement_forbidden` |
+| `UPDATE users SET plan = :p WHERE id = :id ORDER BY id` | `update` | `sql_statement_forbidden` |
+| `UPDATE users SET plan = :p WHERE id = :id LIMIT 1` | `update` | `sql_statement_forbidden` |
+| `DELETE FROM users WHERE id = :id ORDER BY id` | `delete` | `sql_statement_forbidden` |
+| `DELETE FROM users WHERE id = :id LIMIT 1` | `delete` | `sql_statement_forbidden` |
 | `UPDATE users SET plan = 'free'` | `update` | `sql_unbounded_write` |
 | `DELETE FROM users` | `delete` | `sql_unbounded_write` |
 | `DELETE FROM users WHERE 1=1` | `delete` | `sql_unbounded_write` |
@@ -454,28 +468,39 @@ every `SQLITE_CREATE_*` and `SQLITE_DROP_*` constant listed in §0 (including `V
 forbidden-function set. Everything else gets `SQLITE_OK`. The authorizer is attached **after** Airlock's own setup statements on that connection.
 
 **Read recording.** The authorizer also records each `SQLITE_READ` `(table, column)` into a per-call list, **but only while a
-`recording` flag is set**. `SqlExecuteTool` sets the flag immediately before `conn.execute(<agent SQL>)` and clears it right after.
+`recording` flag is set**. `SqlExecuteTool` sets the flag immediately before executing an agent `SELECT` and clears it right after.
 Airlock's own derived queries (before-image, `MAX(rowid)`, new-rowid lookup) read `*`, so they must not be recorded.
 
 ### 6.3 `sql.execute` dispatch protocol (`src/tools.py::SqlExecuteTool`)
 
 Args: `{"environment": "prod", "sql": "...", "params": {...}}`. `params` must be a dict (`args_invalid` otherwise).
-Environments map to database files: `SqlExecuteTool(env_dbs={"prod": "/path/app.db"})`.
+Only `sql.execute` routes by environment: the gateway's derived `environment` (from the argument or policy default) is
+passed as `SqlContext.environment`, and `SqlExecuteTool` connects only to that environment. The context wins over the
+`environment` field in args. Environments map to database files: `SqlExecuteTool(env_dbs={"prod": "/path/app.db"})`.
 
 ```
 conn = sqlite3.connect(env_db, isolation_level=None); conn.set_authorizer(sql_authorizer)
-BEGIN IMMEDIATE                                     # holds the write lock: count == what we delete
+BEGIN IMMEDIATE                                     # holds the write lock: count == what we change
 select  -> recording on; cur = execute(sql, params); recording off
            rows = cur.fetchmany(200); COMMIT
            return {"rows": rows, "truncated": bool, "columns_read": sorted(set("table.column" reads, minus the §2 exclusions))}
 update/delete:
+    if any agent param starts with __airlock_: raise ToolError     # reserved for the rewritten rowid bindings
     before = execute(derived "SELECT rowid AS __rowid__, * FROM <table> WHERE <where>", params).fetchall()
+    if before is empty: COMMIT; return {"rowcount": 0}             # skip the write and register no undo
+    total = SELECT COUNT(*) FROM <table>
     if sql_max_rows is not None and len(before) > sql_max_rows:
         ROLLBACK -> gateway escalates: ledger decision='approval', status awaiting_approval, approval codes ("sql_blast_radius",)
                     (skipped when execute_approved waives it, §5.2)
-    cur = execute(sql, params)
+    if approved_row_count is None and total > 1 and len(before) == total:
+        ROLLBACK -> gateway escalates the same way with ("sql_blast_radius",)   # whole-table write
+    rewrite parsed UPDATE/DELETE with sqlglot: WHERE becomes rowid IN (:__airlock_rowid_0, ...) with the before-image
+        __rowid__ values bound as named params; SET is unchanged and the agent's WHERE is not run a second time
+    cur = execute(rewritten_sql, {**params, **rowid_params})
     if cur.rowcount != len(before): ROLLBACK -> failed, error "sql_rowcount_mismatch"
-    gateway.prepare_undo(kind="sql_restore_rows", target=<table>, payload={"op", "columns", "rows":[{"rowid", "values"}]})
+    gateway.prepare_undo(kind="sql_restore_rows", target=<table>,
+                         payload={"op": verdict.kind, "columns": ["__rowid__", ...table columns],
+                                  "rows": [[rowid, ...column values], ...]})
                                                     # saga row written to airlock.db as 'prepared' BEFORE target commit
     COMMIT
 insert:
@@ -570,9 +595,9 @@ body:    Hi, my order ORD-1002 arrived 9 days late. Can I get the $19 shipping b
 
 ## 9. Saga undos (`src/saga.py`)
 
-- **SQL writes are undoable.** The before-image payload is `{"op", "columns": [cursor.description names, first = "__rowid__"], "rows": [tuples]}`.
+- **SQL writes are undoable.** The before-image payload is `{"op", "columns": ["__rowid__", ...table columns], "rows": [[rowid, ...column values], ...]}`.
   `sql_restore_rows` restores it:
-  - for a delete, `INSERT INTO t (rowid, <columns[1:]>) VALUES (<one ? per column>)` with each tuple as-is
+  - for a delete, `INSERT INTO t (rowid, <columns[1:]>) VALUES (<one ? per column>)` with each row as-is
   - for an update, `UPDATE t SET <c = ? for c in columns[1:]> WHERE rowid = ?` with `(*row[1:], row[0])`
 
   Both were verified to round-trip identically (§0). `sql_delete_rows` runs `DELETE FROM t WHERE rowid IN (...)`.
@@ -580,8 +605,9 @@ body:    Hi, my order ORD-1002 arrived 9 days late. Can I get the $19 shipping b
   `status='manual_required'`, and its payload gives operator instructions
   (`{"action":"recover funds","refund_id":"re_000001","order_id":...}`). **This is why irreversible effects need gates before they run.**
 - `rollback_run(run_id, operator)`: applies `registered` undos in **reverse step order** (last in, first out) and stops at the first failure.
-  It uses a target connection **without** the agent authorizer (this is an operator action), and runs **even during a freeze**
-  (a rollback restores the pre-freeze state). It returns the list of undo rows with their final statuses.
+  An undo whose restore does not affect exactly one row (or raises an error) is marked `status='failed'` with its error, and
+  rollback stops. It uses a target connection **without** the agent authorizer (this is an operator action), and runs
+  **even during a freeze** (a rollback restores the pre-freeze state). It returns the list of undo rows with their final statuses.
 - v0.1 limits: tables must have a rowid (not `WITHOUT ROWID`). INSERTs with an explicit rowid below `MAX(rowid)` are not captured.
 
 ---
@@ -765,5 +791,11 @@ switched off, and confirm it **fails** there. A test that can't fail proves noth
 - SQL: SQLite targets only. No `WITHOUT ROWID` undo. Positional `?` params are rejected by design. Statements are classified,
   not semantically verified. The blast-radius check plus the authorizer is the backstop.
 - Cross-run duplicate detection covers only tools with `dedup_fields`, within `dedup_window_s`.
+- A whole-table or over-limit write in a run that already needs approval for another reason cannot be approved in one
+  step; execution aborts stale.
+- `INSERT ... SELECT` has no row-count guard.
+- A table with one row is exempt from the whole-table rule.
+- Approvals bind the statement and approved row count, not specific row identities.
+- Rollback of an update that changes a rowid or primary key fails rather than restores.
 - No auth or multi-tenant isolation until `src/api.py` exists.
 - `outcome_unknown` on a tool without idempotency support needs a human (`resolve_unknown`). Airlock never guesses.

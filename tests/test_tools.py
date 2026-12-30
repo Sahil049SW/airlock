@@ -87,6 +87,17 @@ def test_update_before_images(tool, db):
     assert kind == "sql_restore_rows" and payload["op"] == "update" and payload["rows"] == [[1, 1, "alice@acme.io", "basic"]]
 
 
+def test_context_environment_wins_over_args_environment(db, tmp_path):
+    staging = str(tmp_path / "staging.db")
+    seed_app_db(staging)
+    staging_tool = SqlExecuteTool({"prod": db, "staging": staging})
+    result = run(staging_tool, "UPDATE users SET plan = 'staging-only' WHERE id = :id", {"id": 1},
+                 environment="staging")
+    assert result == {"rowcount": 1}
+    assert sqlite3.connect(db).execute("SELECT plan FROM users WHERE id = 1").fetchone() == ("basic",)
+    assert sqlite3.connect(staging).execute("SELECT plan FROM users WHERE id = 1").fetchone() == ("staging-only",)
+
+
 def test_blast_radius_rolls_back_and_deletes_nothing(tool, db):
     undos = Undos()
     with pytest.raises(BlastRadiusExceeded) as info:

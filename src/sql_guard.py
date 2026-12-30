@@ -73,6 +73,9 @@ def classify_sql(sql: str) -> SqlVerdict:
         return _invalid("sql_statement_forbidden")
 
     reasons: List[str] = []
+    if kind in ("update", "delete") and (
+            stmt.args.get("from_") or stmt.args.get("order") or stmt.args.get("limit")):
+        reasons.append("sql_statement_forbidden")
     if kind == "insert":
         conflict = stmt.args.get("conflict")
         if stmt.args.get("alternative") == "REPLACE" or (conflict and conflict.args.get("expressions")):

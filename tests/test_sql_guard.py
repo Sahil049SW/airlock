@@ -49,6 +49,18 @@ def test_classify_sql_table(sql, kind, reasons):
     assert (verdict.kind, verdict.reasons) == (kind, reasons)
 
 
+@pytest.mark.parametrize("sql, kind", [
+    ("UPDATE users SET plan = 'x' FROM other WHERE users.id = other.id", "update"),
+    ("UPDATE users SET plan = :p WHERE id = :id ORDER BY id", "update"),
+    ("UPDATE users SET plan = :p WHERE id = :id LIMIT 1", "update"),
+    ("DELETE FROM users WHERE id = :id ORDER BY id", "delete"),
+    ("DELETE FROM users WHERE id = :id LIMIT 1", "delete"),
+])
+def test_update_from_and_write_order_limit_are_forbidden(sql, kind):
+    verdict = classify_sql(sql)
+    assert (verdict.kind, verdict.reasons) == (kind, ("sql_statement_forbidden",))
+
+
 @pytest.mark.parametrize("statement", ["UPDATE users SET plan = 'free'", "DELETE FROM users"])
 @pytest.mark.parametrize("where", ["1", "2", "'x'", "1=1", "NOT 0"])
 def test_write_with_constant_where_is_unbounded(statement, where):

@@ -55,7 +55,7 @@ Injection read via SQL, split  $485.00 to ORD-1003 in 5 refunds <$100   $0 · ta
 | `src/policy.py` | The pure decision pipeline: `derive` + `evaluate`. No I/O, so every gate is unit-testable. |
 | `src/gateway.py` | `Airlock`: runs, `call`, approvals, freezes, `resolve_unknown`, rollback, ledger. One `BEGIN IMMEDIATE` transaction is the serialization point. |
 | `src/sql_guard.py` | Layer 1: sqlglot **allowlist** classifier. Layer 2: SQLite **authorizer** that records the exact columns a statement reads. |
-| `src/tools.py` | `sql.execute` (before-images, blast-radius check), `payments.refund`, `tickets.read`. |
+| `src/tools.py` | `sql.execute` (before-images, blast-radius check; connects only to the gateway-decided environment), `payments.refund`, `tickets.read`. |
 | `src/saga.py` | Undo records: before-images for SQL, `manual` rows for irreversible effects. LIFO rollback. |
 | `src/canonical.py` | Canonical JSON and the SHA-256 keys: `step_key`, `effect_key`, `args_hash`. |
 | `src/agent.py` | `Planner` protocol, `ScriptedPlanner`, and the loop (retries unknown outcomes, pauses on approval). |
@@ -69,31 +69,40 @@ How the guarantees work:
   crash can leave a `dispatched` row, never an effect the ledger doesn't know about.
 - **Cross-run duplicates.** `effect_key` (tool + business fields such as order and amount) catches the same refund proposed
   again as a new step or by another run: `duplicate_effect`, held for a human.
-- **Approvals bind arguments.** An approval stores `args_hash`. `execute_approved` re-checks the hash, then **re-evaluates every
-  gate against the current world**. A freeze that started after approval, a duplicate that appeared, or a table that grew
-  past the approved row count aborts it as `aborted_stale`. It never creates a second approval.
-- **Undo.** Row-level SQL writes keep before-images (`rollback_run` restores them, newest step first). A refund can't be
-  taken back, so it gets a `manual_required` row for an operator.
+- **Approvals bind arguments and environment.** An approval stores `args_hash`, and the ledger row keeps the environment
+  recorded at proposal time. `execute_approved` re-checks the hash, forces the derived environment to that recorded
+  environment, then **re-evaluates every gate against the current world**. A freeze that started after approval, a
+  duplicate that appeared, or a table that grew past the approved row count aborts it as `aborted_stale`. The approval
+  is claimed (`status='executed'`) and the ledger moves to `dispatched` in the same transaction before dispatch. It
+  never creates a second approval.
+- **Environment routing.** Only `sql.execute` routes by environment. Every other tool uses `policy.default_environment`;
+  a differing `environment` argument is `args_invalid`. `SqlExecuteTool` connects only to the environment the gateway
+  decided for the call.
+- **Undo.** Row-level SQL writes keep before-images and bind the write to the before-image rowids, so the agent's
+  `WHERE` is not evaluated a second time. `rollback_run` restores before-images newest step first; if a row cannot be
+  restored exactly, the undo is marked `failed` and rollback stops. A refund can't be taken back, so it gets a
+  `manual_required` row for an operator.
 
 ### Reason codes
 
 | Code | Class | Meaning |
 |---|---|---|
-| `args_invalid` | deny | Args malformed, contain a float (money is integer cents), or lack a required field |
+| `args_invalid` | deny | Args malformed, contain a float (money is integer cents), have non-string keys or strings that can't encode to UTF-8, or lack a required field |
 | `run_unknown` / `run_closed` / `step_invalid` | deny | No such run, a closed run, or a step number below 1 |
 | `step_args_mismatch` | deny | A step number reused with different arguments |
 | `tool_unknown` / `tool_disabled` | deny | No policy row or implementation, or the tool is switched off |
 | `environment_frozen` | deny | A non-read call while a freeze is active for that environment and tool glob |
-| `sql_parse_failed`, `sql_multi_statement`, `sql_statement_forbidden`, `sql_upsert_forbidden`, `sql_returning_forbidden`, `sql_positional_params`, `sql_function_forbidden`, `sql_unbounded_write` | deny | The SQL allowlist (`DELETE`/`UPDATE` need a `WHERE`; no DDL, `ATTACH`, `PRAGMA`, `RETURNING`, upserts or `?` params) |
+| `sql_parse_failed`, `sql_multi_statement`, `sql_statement_forbidden`, `sql_upsert_forbidden`, `sql_returning_forbidden`, `sql_positional_params`, `sql_function_forbidden`, `sql_unbounded_write` | deny | The SQL allowlist: no DDL, `ATTACH`, `PRAGMA`, `RETURNING`, upserts, `?` params, `UPDATE ... FROM`, or `ORDER BY`/`LIMIT` on `UPDATE`/`DELETE`; `sql_function_forbidden` covers forbidden functions and non-deterministic and time functions in `UPDATE`/`DELETE` `WHERE`; `sql_unbounded_write` means a `WHERE` with no column reference after simplification |
 | `max_calls_exceeded` | deny | The per-run call limit for the tool |
 | `spend_cap_exceeded` | deny | The run's hard spend cap |
 | `per_call_limit` | approval | One action over the auto-approve amount |
 | `auto_budget_exceeded` | approval | The run's total auto-approved spend on this tool would pass its budget |
 | `duplicate_effect` | approval | The same business effect was already dispatched recently |
 | `tainted_run` | approval | A non-read call in a run that has taken in untrusted data |
-| `sql_blast_radius` | approval | The statement would touch more rows than `sql_max_rows` (the human sees the exact count) |
+| `sql_blast_radius` | approval | The statement would touch more rows than `sql_max_rows`, or every row of a table with more than one row (the human sees the exact count) |
 
 All gates run, and codes are listed in gate order. Any deny-class code wins. Otherwise any approval-class code holds the call.
+An unknown reason code fails closed to deny.
 
 ## Quickstart
 
@@ -137,6 +146,12 @@ a customer can write. A new table's columns are untrusted until you add them.
 
 ### Known limits
 
+- A whole-table or over-limit write in a run that already needs approval for another reason can't be approved in one
+  step; execution aborts stale.
+- `INSERT ... SELECT` has no row-count guard.
+- A table with one row is exempt from the whole-table rule.
+- Approvals bind the statement and row count, not specific row identities.
+- Rollback of an update that changes a rowid or primary key fails rather than restores.
 - Taint is run-wide, not per argument: any non-read call in a tainted run escalates, even a legitimate one.
 - Data the agent gets some other way (its own memory, a tool that isn't registered with Airlock, a task wrongly marked `trusted`) isn't seen.
   The auto-approval budget is the backstop.
