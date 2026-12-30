@@ -13,6 +13,8 @@ from sqlglot.optimizer.simplify import simplify
 logging.getLogger("sqlglot").setLevel(logging.ERROR)  # silence the Command-fallback warning
 
 FORBIDDEN_FUNCTIONS = frozenset({"load_extension", "readfile", "writefile", "edit", "fts3_tokenizer"})
+_NONDETERMINISTIC_FUNCTIONS = frozenset({"random", "randomblob", "changes", "last_insert_rowid", "total_changes"})
+_NOW_TIME_FUNCTIONS = frozenset({"date", "time", "datetime", "julianday", "strftime", "unixepoch"})
 _ROOT_KINDS = {exp.Select: "select", exp.Insert: "insert", exp.Update: "update", exp.Delete: "delete"}
 _ROWID_NAMES = {"rowid", "oid", "_rowid_"}
 
@@ -35,6 +37,24 @@ def _target_table(stmt: exp.Expression) -> Optional[exp.Table]:
     if isinstance(target, exp.Schema):  # INSERT INTO users (cols...) VALUES ...
         target = target.this
     return target if isinstance(target, exp.Table) else None
+
+
+def _has_nondeterministic_function(where: exp.Expression) -> bool:
+    for node in where.walk():
+        if isinstance(node, (exp.Rand, exp.CurrentTimestamp, exp.CurrentDate, exp.CurrentTime)):
+            return True
+        if isinstance(node, exp.Date) and node.args.get("this") is None:
+            return True
+        if isinstance(node, exp.Anonymous):
+            name = node.name.lower()
+            if name in _NONDETERMINISTIC_FUNCTIONS:
+                return True
+            if name in _NOW_TIME_FUNCTIONS and (
+                not node.expressions
+                or any(isinstance(a, exp.Literal) and a.is_string and a.this.lower() == "now" for a in node.expressions)
+            ):
+                return True
+    return False
 
 
 def classify_sql(sql: str) -> SqlVerdict:
@@ -61,11 +81,12 @@ def classify_sql(sql: str) -> SqlVerdict:
         reasons.append("sql_returning_forbidden")  # only SELECT may return data: keeps column taint complete
     if any(p.sql() == "?" for p in stmt.find_all(exp.Placeholder)):
         reasons.append("sql_positional_params")
-    if {f.name.lower() for f in stmt.find_all(exp.Anonymous)} & FORBIDDEN_FUNCTIONS:
-        reasons.append("sql_function_forbidden")
-
     where_node = stmt.args.get("where")
     where = where_node.this if where_node is not None else None
+    if ({f.name.lower() for f in stmt.find_all(exp.Anonymous)} & FORBIDDEN_FUNCTIONS
+            or (kind in ("update", "delete") and where is not None and _has_nondeterministic_function(where))):
+        reasons.append("sql_function_forbidden")
+
     if kind in ("update", "delete"):
         simplified = simplify(where.copy()) if where is not None else None
         if where is None or simplified.find(exp.Column) is None:  # no column reference means nothing bounds the rows

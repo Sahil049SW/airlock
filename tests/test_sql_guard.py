@@ -68,6 +68,52 @@ def test_gateway_denies_delete_where_constant(world):
     assert world.users() == 5
 
 
+@pytest.mark.parametrize("statement", ["UPDATE users SET plan = 'free'", "DELETE FROM users"])
+@pytest.mark.parametrize("where", [
+    "id = (SELECT id FROM users ORDER BY random() LIMIT 1)",
+    "created_at < datetime('now')",
+    "id = length(randomblob(4))",
+])
+def test_write_with_nondeterministic_where_is_rejected(statement, where):
+    assert classify_sql(f"{statement} WHERE {where}").reasons == ("sql_function_forbidden",)
+
+
+@pytest.mark.parametrize("where", [
+    "created_at < date('now')",
+    "created_at < time()",
+    "created_at < datetime()",
+    "created_at < julianday('now')",
+    "created_at < strftime('%s', 'now')",
+    "created_at < unixepoch()",
+    "created_at < CURRENT_TIMESTAMP",
+    "created_at < CURRENT_DATE",
+    "created_at < CURRENT_TIME",
+    "id = changes()",
+    "id = last_insert_rowid()",
+    "id = total_changes()",
+])
+def test_other_nondeterministic_where_functions_are_rejected(where):
+    assert classify_sql(f"DELETE FROM users WHERE {where}").reasons == ("sql_function_forbidden",)
+
+
+@pytest.mark.parametrize("where", [
+    "created_at < datetime('2020-01-01')",
+    "created_at < strftime('%Y', created_at)",
+    "id = :id",
+])
+def test_deterministic_where_functions_are_allowed(where):
+    assert classify_sql(f"DELETE FROM users WHERE {where}").reasons == ()
+
+
+def test_gateway_denies_delete_with_random_where(world):
+    world.airlock.start_run("agent", "task", "trusted", "prod", 100000, run_id="run_random")
+    sql = "DELETE FROM users WHERE id = (SELECT id FROM users ORDER BY random() LIMIT 1)"
+    r = world.airlock.call("run_random", 1, "sql.execute",
+                           {"environment": "prod", "sql": sql, "params": {}})
+    assert (r.outcome, r.reason_codes) == ("denied", ("sql_function_forbidden",))
+    assert world.users() == 5
+
+
 def test_reason_order_is_stable():
     v = classify_sql("INSERT OR REPLACE INTO users(id) VALUES (?) RETURNING id")
     assert v.reasons == ("sql_upsert_forbidden", "sql_returning_forbidden", "sql_positional_params")
