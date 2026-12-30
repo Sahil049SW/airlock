@@ -193,6 +193,48 @@ def test_sql_execute_explicit_environment_routes_to_staging(world, tmp_path):
     assert _order_amount(world.app_db) == 12900
 
 
+@pytest.mark.parametrize("sql", [
+    "DELETE FROM users WHERE id = id",
+    "DELETE FROM users WHERE id IS NOT NULL",
+    "UPDATE users SET plan = 'x' WHERE id IN (SELECT id FROM users)",
+])
+def test_whole_table_write_requires_approval(world, sql):
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "sql.execute", {"environment": "prod", "sql": sql, "params": {}})
+    assert (r.outcome, r.reason_codes) == ("awaiting_approval", ("sql_blast_radius",))
+    assert world.users() == 5
+
+
+def test_bounded_write_by_id_still_succeeds(world):
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "sql.execute", {
+        "environment": "prod", "sql": "UPDATE users SET plan = :p WHERE id = :id", "params": {"p": "pro", "id": 1}})
+    assert (r.outcome, r.result) == ("succeeded", {"rowcount": 1})
+    assert world.sql("SELECT plan FROM users WHERE id = 1") == [("pro",)]
+
+
+def test_single_row_table_can_be_updated_by_id(world):
+    world.sql("CREATE TABLE notes (id INTEGER PRIMARY KEY, txt TEXT)")
+    world.sql("INSERT INTO notes VALUES (1, 'a')")
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "sql.execute", {
+        "environment": "prod", "sql": "UPDATE notes SET txt = :t WHERE id = :id", "params": {"t": "b", "id": 1}})
+    assert (r.outcome, r.result) == ("succeeded", {"rowcount": 1})
+    assert world.sql("SELECT txt FROM notes WHERE id = 1") == [("b",)]
+
+
+def test_approved_whole_table_delete_runs(world):
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "sql.execute", {
+        "environment": "prod", "sql": "DELETE FROM users WHERE id = id", "params": {}})
+    assert (r.outcome, r.reason_codes) == ("awaiting_approval", ("sql_blast_radius",))
+    assert world.users() == 5
+    assert world.airlock.approve(r.approval_id, "lead", "approved")["status"] == "approved"
+    done = world.airlock.execute_approved(r.approval_id)
+    assert (done.outcome, done.result) == ("succeeded", {"rowcount": 5})
+    assert world.users() == 0
+
+
 def test_freeze_glob_and_lift(world):
     run_id = start(world)
     world.clock.set(FREEZE_START + 5)

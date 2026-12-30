@@ -115,8 +115,11 @@ class SqlExecuteTool:
         cur = conn.execute(derive_before_image_sql(verdict), params)  # Airlock's own read: not recorded
         columns = [d[0] for d in cur.description]  # ["__rowid__", ...table columns]
         before = cur.fetchall()
+        total = conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         limit = context.approved_row_count if context.approved_row_count is not None else context.sql_max_rows
         if limit is not None and len(before) > limit:
+            raise BlastRadiusExceeded(len(before))
+        if context.approved_row_count is None and total > 1 and len(before) == total:
             raise BlastRadiusExceeded(len(before))
         cur = conn.execute(sql, params)
         if cur.rowcount != len(before):

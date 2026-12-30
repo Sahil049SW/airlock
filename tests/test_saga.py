@@ -136,11 +136,11 @@ def test_refund_saga_row_is_manual_and_rollback_leaves_it_alone(world):
 
 def test_floats_and_blobs_survive_a_rollback(world):
     world.sql("CREATE TABLE gadgets (name TEXT, price REAL, photo BLOB)")
-    world.sql("INSERT INTO gadgets VALUES ('a', 1.25, X'00FF10'), ('b', NULL, NULL)")
+    world.sql("INSERT INTO gadgets VALUES ('a', 1.25, X'00FF10'), ('b', NULL, NULL), ('c', 2.5, X'ABCD')")
     before = snapshot(world, "gadgets")
     run_id = start(world)
     world.airlock.call(run_id, 1, "sql.execute", {"environment": "prod", "sql": "DELETE FROM gadgets WHERE name IN ('a', 'b')", "params": {}})
-    assert world.sql("SELECT COUNT(*) FROM gadgets") == [(0,)]
+    assert world.sql("SELECT COUNT(*) FROM gadgets") == [(1,)]
     world.airlock.rollback_run(run_id, "ops")
     assert snapshot(world, "gadgets") == before
 
