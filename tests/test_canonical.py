@@ -16,6 +16,18 @@ def test_float_anywhere_is_rejected(bad):
         canonical_json(bad)
 
 
+@pytest.mark.parametrize("bad", [{1: "x"}, {"a": {2: "y"}}, {"x": chr(0xD800)}, {chr(0xD800): "x"}])
+def test_non_string_keys_and_non_utf8_strings_are_rejected(bad):
+    with pytest.raises(ValueError):
+        canonical_json(bad)
+
+
+def test_non_string_key_cannot_share_a_step_key_with_its_string_form():
+    with pytest.raises(ValueError):
+        step_key("run", 1, "t", {1: "x"})
+    assert step_key("run", 1, "t", {"1": "x"})
+
+
 def test_unserializable_raises_type_error():
     with pytest.raises(TypeError):
         canonical_json({"x": object()})

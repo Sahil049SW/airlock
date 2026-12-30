@@ -4,21 +4,28 @@ import json
 from typing import Any, Iterable
 
 
-def _reject_floats(value: Any) -> None:
+def _validate(value: Any) -> None:
     if isinstance(value, float):
         raise ValueError("floats are not allowed in args (money is integer cents)")
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError("strings must be valid UTF-8") from exc
     if isinstance(value, dict):
         for k, v in value.items():
-            _reject_floats(k)
-            _reject_floats(v)
+            if not isinstance(k, str):
+                raise ValueError("object keys must be strings")
+            _validate(k)
+            _validate(v)
     elif isinstance(value, (list, tuple)):
         for v in value:
-            _reject_floats(v)
+            _validate(v)
 
 
 def canonical_json(value: Any) -> str:
     """Sorted keys, no whitespace, no ASCII escaping. A float anywhere raises ValueError; unserializable raises TypeError."""
-    _reject_floats(value)
+    _validate(value)
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 

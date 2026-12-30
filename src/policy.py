@@ -249,7 +249,8 @@ def evaluate(
             codes.append("tainted_run")
 
     tainted_denies = policy is not None and policy.taint_action == "deny"
-    is_deny = lambda c: c in DENY_CODES or (c == "tainted_run" and tainted_denies)
+    is_deny = lambda c: (c in DENY_CODES or (c == "tainted_run" and tainted_denies)
+                         or (c not in APPROVAL_CODES and c != "tainted_run"))
     if any(is_deny(c) for c in codes):
         outcome = "deny"
     elif codes:

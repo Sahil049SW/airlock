@@ -14,7 +14,7 @@ from functools import partial
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
 from src import saga
-from src.canonical import args_hash, canonical_json, dump_json, load_json, step_key as compute_step_key
+from src.canonical import args_hash, canonical_json, dump_json, load_json, sha256_hex, step_key as compute_step_key
 from src.fakes import ToolError, ToolTimeout
 from src.policy import (
     EffectRow, FreezeRow, PolicyRow, ProposedCall, RunState, approval_codes, derive, evaluate,
@@ -224,7 +224,17 @@ class Airlock:
         codes = tuple(json.loads(row["reason_codes"]))
         sk, status = row["step_key"], row["status"]
         if row["decision"] == "header":  # a call that collides with the run header can only be a step-0 call
-            return CallResult("denied", sk, ("step_invalid",))
+            denied_key = sha256_hex("header_collision\x1f" + row["step_key"])
+            prior = conn.execute("SELECT * FROM run_ledger WHERE step_key = ?", (denied_key,)).fetchone()
+            if prior is not None:
+                return self._existing(conn, dict(prior), policy, now)
+            conn.execute(
+                "INSERT INTO run_ledger (run_id, step, tool, args_json, step_key, environment, effect, decision,"
+                " reason_codes, status, cost_cents, attempts, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, 'none', 'deny', ?, 'denied', 0, 0, ?, ?)",
+                (row["run_id"], row["step"], row["tool"], row["args_json"], denied_key, row["environment"],
+                 json.dumps(["step_invalid"]), now, now))
+            return CallResult("denied", denied_key, ("step_invalid",))
         if status == "succeeded":
             return CallResult("replayed", sk, codes, result=load_json(row["result_json"]) if row["result_json"] else None)
         if status in ("denied", "rejected", "expired", "failed"):

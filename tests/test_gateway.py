@@ -112,10 +112,31 @@ def test_invalid_step_is_denied_and_recorded(world, step):
 
 def test_step_zero_cannot_collide_with_the_run_header(world):
     run_id = start(world)
-    header_args = world.airlock.ledger(run_id)[0]["args"]
-    r = world.airlock.call(run_id, 0, "airlock.run", header_args)
+    header = world.airlock.ledger(run_id)[0]
+    r = world.airlock.call(run_id, 0, "airlock.run", header["args"])
     assert (r.outcome, r.reason_codes) == ("denied", ("step_invalid",))
-    assert world.airlock.ledger(run_id)[0]["status"] == "run_open"
+    rows = world.airlock.ledger(run_id)
+    assert len(rows) == 2 and rows[0] == header and rows[0]["status"] == "run_open"
+    denied = row_of(world, run_id, 0)
+    assert (denied["decision"], denied["status"], denied["reason_codes"]) == ("deny", "denied", ["step_invalid"])
+    assert denied["step_key"] == r.step_key != header["step_key"]
+
+
+def test_non_string_key_args_are_denied_not_coerced(world):
+    run_id = start(world)
+    bad = world.airlock.call(run_id, 1, "payments.refund", {**REFUND, 1: "x"})
+    good = world.airlock.call(run_id, 2, "payments.refund", {**REFUND, "1": "x"})
+    assert (bad.outcome, bad.reason_codes) == ("denied", ("args_invalid",))
+    assert row_of(world, run_id, 1)["status"] == "denied"
+    assert good.outcome == "succeeded" and good.step_key != bad.step_key
+
+
+def test_surrogate_args_denied_args_invalid_and_recorded(world):
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "payments.refund", {**REFUND, "reason": chr(0xD800)})
+    assert (r.outcome, r.reason_codes) == ("denied", ("args_invalid",))
+    assert row_of(world, run_id, 1)["status"] == "denied"
+    assert world.provider.refund_count == 0
 
 
 def test_float_args_denied_with_args_invalid_and_recorded(world):

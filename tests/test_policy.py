@@ -4,6 +4,7 @@ from src.canonical import effect_key, step_key
 from src.policy import (
     EffectRow, FreezeRow, PolicyRow, ProposedCall, RunState, approval_codes, derive, evaluate,
 )
+from src.sql_guard import SqlVerdict
 
 NOW = 1797760800
 REFUND_ARGS = {"order_id": "ORD-1001", "amount_cents": 4900, "reason": "damaged"}
@@ -230,3 +231,10 @@ def test_invalid_calls_get_unique_step_keys_per_run_step_and_tool():
 def test_every_gate_runs_after_an_early_failure():
     d = evaluate(refund_call(args={"order_id": "x", "amount_cents": -5}), RunState(), REFUND, [], NOW)
     assert d.reason_codes[:2] == ("args_invalid", "run_unknown")
+
+
+def test_unknown_reason_code_fails_closed_to_deny(monkeypatch):
+    monkeypatch.setattr("src.policy.classify_sql",
+                        lambda sql: SqlVerdict("select", None, None, ("mystery_code",)))
+    d = evaluate(sql_call("SELECT 1"), OPEN, SQL, [], NOW)
+    assert (d.outcome, d.reason_codes) == ("deny", ("mystery_code",))
