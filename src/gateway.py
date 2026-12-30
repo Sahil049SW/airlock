@@ -9,7 +9,7 @@ import json
 import sqlite3
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Callable, Dict, List, Literal, Optional, Tuple
 
@@ -459,9 +459,10 @@ class Airlock:
         # 2-3. re-evaluate against the CURRENT state, without this step's own row and without the run budget
         policy = self._policy(conn, row["tool"])
         call = ProposedCall(row["run_id"], row["step"], row["tool"], args)
-        d = derive(call, policy)
+        d = replace(derive(call, policy), environment=row["environment"])
         state = self._run_state(conn, call, d, policy, exclude_step_key=row["step_key"], ignore_denied_steps=True)
-        decision = evaluate(call, state, policy, self._freezes(conn, d, row["tool"]), now, execute_approved=True)
+        decision = evaluate(call, state, policy, self._freezes(conn, d, row["tool"]), now, execute_approved=True,
+                            derived=d)
         deny = [c for c in decision.reason_codes if decision.outcome == "deny" and c not in approval_codes(decision, policy)]
         unapproved = [c for c in approval_codes(decision, policy) if c not in a["reason_codes"]]
         if deny or unapproved:

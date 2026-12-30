@@ -186,10 +186,11 @@ def evaluate(
     now: int,
     *,
     execute_approved: bool = False,
+    derived: Optional[Derived] = None,
 ) -> Decision:
     """Run every gate and return the Decision. `execute_approved=True` switches auto_budget_exceeded off (a human
     has already approved this exact call)."""
-    d = derive(call, policy)
+    d = derived if derived is not None else derive(call, policy)
     codes: List[str] = []
 
     # G0

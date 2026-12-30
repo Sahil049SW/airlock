@@ -4,7 +4,7 @@ import threading
 
 import pytest
 
-from src.fakes import FREEZE_END, FREEZE_START
+from src.fakes import FREEZE_END, FREEZE_START, seed_app_db
 from src.schema import connect
 
 SMALL = {"order_id": "ORD-1002", "amount_cents": 1900, "reason": "late delivery"}
@@ -268,6 +268,40 @@ def test_unapproved_dispatch_time_code_aborts_without_a_second_approval(world):
     assert (result.outcome, result.reason_codes) == ("rejected", ("sql_blast_radius",))
     assert world.airlock.get_approval(r.approval_id)["abort_codes"] == ["sql_blast_radius"]
     assert world.users() == 5 and approval_count(world) == 1
+
+
+def _proposed_sql_before_policy_change(world, tmp_path):
+    start(world)
+    world.airlock.call("run_a", 1, "tickets.read", {"ticket_id": "TCK-3001"})
+    r = world.airlock.call("run_a", 2, "sql.execute", {
+        "sql": "UPDATE users SET plan='hacked' WHERE id=1", "params": {}})
+    assert r.outcome == "awaiting_approval" and r.reason_codes == ("tainted_run",)
+    assert [x for x in world.airlock.ledger("run_a") if x["step"] == 2][0]["environment"] == "prod"
+    world.airlock.approve(r.approval_id, "lead")
+    staging = str(tmp_path / "staging.db")
+    seed_app_db(staging)
+    world.airlock.tools["sql.execute"].env_dbs["staging"] = staging
+    world.policy("sql.execute", default_environment="staging")
+    return r, staging
+
+
+def test_execute_approved_checks_the_freeze_of_the_proposed_environment(world, tmp_path):
+    r, staging = _proposed_sql_before_policy_change(world, tmp_path)
+    world.airlock.freeze("prod", world.clock() - 10, world.clock() + 1000, "incident", "ops")
+    result = world.airlock.execute_approved(r.approval_id)
+    assert (result.outcome, result.reason_codes) == ("rejected", ("environment_frozen",))
+    a = world.airlock.get_approval(r.approval_id)
+    assert (a["status"], a["abort_codes"]) == ("aborted_stale", ["environment_frozen"])
+    assert world.sql("SELECT plan FROM users WHERE id = 1") == [("basic",)]
+    assert sqlite3.connect(staging).execute("SELECT plan FROM users WHERE id = 1").fetchone() == ("basic",)
+
+
+def test_execute_approved_dispatches_to_the_proposed_environment_without_freeze(world, tmp_path):
+    r, staging = _proposed_sql_before_policy_change(world, tmp_path)
+    done = world.airlock.execute_approved(r.approval_id)
+    assert done.outcome == "succeeded" and done.result == {"rowcount": 1}
+    assert world.sql("SELECT plan FROM users WHERE id = 1") == [("hacked",)]
+    assert sqlite3.connect(staging).execute("SELECT plan FROM users WHERE id = 1").fetchone() == ("basic",)
 
 
 def test_a_denied_retry_at_the_same_step_does_not_make_the_approval_stale(world):
