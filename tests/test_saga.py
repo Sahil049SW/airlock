@@ -37,8 +37,44 @@ def test_update_is_restored(world):
     world.airlock.call(run_id, 1, "sql.execute", {"environment": "prod", "sql": "UPDATE users SET plan = :p WHERE id <= :n",
                                                   "params": {"p": "pro", "n": 3}})
     assert world.sql("SELECT plan FROM users WHERE id = 1") == [("pro",)]
-    world.airlock.rollback_run(run_id, "ops")
+    rolled = world.airlock.rollback_run(run_id, "ops")
+    assert [r["status"] for r in rolled] == ["applied"]
     assert snapshot(world) == before
+
+
+def test_update_that_changed_rowid_fails_rollback_instead_of_claiming_applied(world):
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "sql.execute", {
+        "environment": "prod", "sql": "UPDATE users SET id = 10 WHERE id = :old", "params": {"old": 1}})
+    assert r.outcome == "succeeded"
+    rolled = world.airlock.rollback_run(run_id, "ops")
+    assert [r["status"] for r in rolled] == ["failed"]
+    assert "users" in rolled[0]["error"] and "1" in rolled[0]["error"]
+    assert world.airlock.saga_rows(run_id)[0]["status"] == "failed"
+    assert world.sql("SELECT COUNT(*) FROM users WHERE id = 1") == [(0,)]
+
+
+def test_update_rollback_fails_if_row_was_deleted_externally(world):
+    run_id = start(world)
+    world.airlock.call(run_id, 1, "sql.execute", {
+        "environment": "prod", "sql": "UPDATE users SET plan = 'pro' WHERE id = 1", "params": {}})
+    world.sql("DELETE FROM users WHERE id = 1")
+    rolled = world.airlock.rollback_run(run_id, "ops")
+    assert [r["status"] for r in rolled] == ["failed"]
+    assert "users" in rolled[0]["error"] and "1" in rolled[0]["error"]
+    assert world.airlock.saga_rows(run_id)[0]["status"] == "failed"
+
+
+def test_insert_rollback_fails_if_row_was_deleted_externally(world):
+    run_id = start(world)
+    world.airlock.call(run_id, 1, "sql.execute", {
+        "environment": "prod", "sql": "INSERT INTO users (email, plan) VALUES (:e, 'free')",
+        "params": {"e": "new@acme.io"}})
+    world.sql("DELETE FROM users WHERE rowid = 6")
+    rolled = world.airlock.rollback_run(run_id, "ops")
+    assert [r["status"] for r in rolled] == ["failed"]
+    assert "users" in rolled[0]["error"] and "6" in rolled[0]["error"]
+    assert world.airlock.saga_rows(run_id)[0]["status"] == "failed"
 
 
 def test_insert_is_removed(world):

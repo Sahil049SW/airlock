@@ -49,12 +49,16 @@ def _restore_rows(target: sqlite3.Connection, table: str, payload: Dict[str, Any
         names = ", ".join(["rowid"] + [_q(c) for c in columns[1:]])
         sql = f"INSERT INTO {_q(table)} ({names}) VALUES ({', '.join('?' for _ in columns)})"
         for row in rows:
-            target.execute(sql, tuple(row))
+            cur = target.execute(sql, tuple(row))
+            if cur.rowcount != 1:
+                raise RuntimeError(f"restore of {table!r} rowid {row[0]} inserted {cur.rowcount} rows")
     elif op == "update":  # put the old column values back
         assignments = ", ".join(f"{_q(c)} = ?" for c in columns[1:])
         sql = f"UPDATE {_q(table)} SET {assignments} WHERE rowid = ?"
         for row in rows:
-            target.execute(sql, (*row[1:], row[0]))
+            cur = target.execute(sql, (*row[1:], row[0]))
+            if cur.rowcount != 1:
+                raise RuntimeError(f"restore of {table!r} rowid {row[0]} matched {cur.rowcount} rows")
     else:
         raise ValueError(f"unknown before-image op: {op!r}")
 
@@ -65,7 +69,9 @@ def _apply(target: sqlite3.Connection, undo: Dict[str, Any]) -> None:
         _restore_rows(target, undo["target"], payload)
     elif undo["kind"] == "sql_delete_rows":
         rowids = payload["rowids"]
-        target.execute(f"DELETE FROM {_q(undo['target'])} WHERE rowid IN ({', '.join('?' for _ in rowids)})", rowids)
+        cur = target.execute(f"DELETE FROM {_q(undo['target'])} WHERE rowid IN ({', '.join('?' for _ in rowids)})", rowids)
+        if cur.rowcount != len(rowids):
+            raise RuntimeError(f"restore of {undo['target']!r} rowids {rowids} deleted {cur.rowcount} rows")
     else:
         raise ValueError(f"cannot apply an undo of kind {undo['kind']!r}")
 
