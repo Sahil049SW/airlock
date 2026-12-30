@@ -132,7 +132,7 @@ def test_rowcount_mismatch_rolls_back_and_fails(db):
             return conn
 
     with pytest.raises(ToolError, match="sql_rowcount_mismatch"):
-        run(Flaky({"prod": db}), "DELETE FROM users WHERE flip()")
+        run(Flaky({"prod": db}), "DELETE FROM users WHERE id > 0 AND flip()")
     assert count(db) == 5
 
 

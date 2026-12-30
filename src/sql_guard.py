@@ -68,7 +68,7 @@ def classify_sql(sql: str) -> SqlVerdict:
     where = where_node.this if where_node is not None else None
     if kind in ("update", "delete"):
         simplified = simplify(where.copy()) if where is not None else None
-        if where is None or (isinstance(simplified, exp.Boolean) and simplified.this is True):
+        if where is None or simplified.find(exp.Column) is None:  # no column reference means nothing bounds the rows
             reasons.append("sql_unbounded_write")
     return SqlVerdict(kind, _target_table(stmt), where, tuple(reasons), stmt.args.get("with_"))
 

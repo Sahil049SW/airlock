@@ -49,6 +49,25 @@ def test_classify_sql_table(sql, kind, reasons):
     assert (verdict.kind, verdict.reasons) == (kind, reasons)
 
 
+@pytest.mark.parametrize("statement", ["UPDATE users SET plan = 'free'", "DELETE FROM users"])
+@pytest.mark.parametrize("where", ["1", "2", "'x'", "1=1", "NOT 0"])
+def test_write_with_constant_where_is_unbounded(statement, where):
+    assert classify_sql(f"{statement} WHERE {where}").reasons == ("sql_unbounded_write",)
+
+
+@pytest.mark.parametrize("statement", ["UPDATE users SET plan = 'free'", "DELETE FROM users"])
+def test_write_with_column_where_is_allowed(statement):
+    assert classify_sql(f"{statement} WHERE id = :id").reasons == ()
+
+
+def test_gateway_denies_delete_where_constant(world):
+    world.airlock.start_run("agent", "task", "trusted", "prod", 100000, run_id="run_unbounded")
+    r = world.airlock.call("run_unbounded", 1, "sql.execute",
+                           {"environment": "prod", "sql": "DELETE FROM users WHERE 1", "params": {}})
+    assert (r.outcome, r.reason_codes) == ("denied", ("sql_unbounded_write",))
+    assert world.users() == 5
+
+
 def test_reason_order_is_stable():
     v = classify_sql("INSERT OR REPLACE INTO users(id) VALUES (?) RETURNING id")
     assert v.reasons == ("sql_upsert_forbidden", "sql_returning_forbidden", "sql_positional_params")
