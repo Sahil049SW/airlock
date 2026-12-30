@@ -32,11 +32,13 @@ class SqlContext:
                        becomes that row count, so a table that grew since the approval aborts the statement
     prepare_undo       called as prepare_undo(kind, target, payload) BEFORE the target commit, so the saga row exists
                        even if Airlock dies right after the commit
+    environment        the environment the gateway decided; SqlExecuteTool connects only to this database
     """
 
     sql_max_rows: Optional[int] = None
     approved_row_count: Optional[int] = None
     prepare_undo: Optional[Callable[[str, str, dict], None]] = None
+    environment: Optional[str] = None
 
 
 class SqlExecuteTool:
@@ -63,7 +65,7 @@ class SqlExecuteTool:
         if verdict.reasons:  # the gateway denies these first; refuse again here so the tool is safe on its own
             raise ToolError(f"statement rejected: {', '.join(verdict.reasons)}")
 
-        conn = self._connect(args.get("environment") or "prod", timeout_s)
+        conn = self._connect(context.environment, timeout_s)
         authorizer = sql_authorizer(conn)  # attached after connection setup, never on airlock.db
         try:
             conn.execute("BEGIN IMMEDIATE")  # holds the write lock: what we count is what we change

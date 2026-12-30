@@ -137,6 +137,8 @@ def derive(call: ProposedCall, policy: Optional[PolicyRow]) -> Derived:
         # Fallback key keeps run/step/tool so two unrelated invalid calls can never share a step_key.
         fallback = sha256_hex("\x1f".join([call.run_id, str(call.step), call.tool, repr(call.args)]))
         env = call.args.get("environment") if isinstance(call.args, dict) else None
+        if policy is not None and call.tool != "sql.execute":
+            env = None
         return Derived(fallback, None, None, env if isinstance(env, str) and env else env_fallback,
                        policy.effect if policy else "none", 0, None, None, True)
 
@@ -151,6 +153,10 @@ def derive(call: ProposedCall, policy: Optional[PolicyRow]) -> Derived:
 
     if not isinstance(environment, str):
         bad, environment = True, env_fallback
+    if policy and call.tool != "sql.execute":  # only sql.execute routes per environment
+        environment = policy.default_environment
+        if "environment" in args and args["environment"] != policy.default_environment:
+            bad = True
     if policy and call.tool == "sql.execute":
         sql = args.get("sql")
         if not isinstance(sql, str) or not isinstance(args.get("params", {}), dict):

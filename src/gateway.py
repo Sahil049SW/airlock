@@ -266,7 +266,8 @@ class Airlock:
         if getattr(tool, "needs_context", False):
             waiver = approval["approved_row_count"] if approval else None
             kwargs["context"] = SqlContext(sql_max_rows=policy.sql_max_rows, approved_row_count=waiver,
-                                           prepare_undo=partial(self._prepare_undo, row))
+                                           prepare_undo=partial(self._prepare_undo, row),
+                                           environment=row["environment"])
         try:
             result = tool.run(args, **kwargs)
         except BlastRadiusExceeded as exc:

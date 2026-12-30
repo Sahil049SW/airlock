@@ -215,7 +215,9 @@ def test_sql_effect_is_classified_per_statement():
 
 def test_environment_defaults_to_the_policy_default():
     assert derive(refund_call(), REFUND).environment == "prod"
-    assert derive(refund_call(args={**REFUND_ARGS, "environment": "staging"}), REFUND).environment == "staging"
+    d = derive(refund_call(args={**REFUND_ARGS, "environment": "staging"}), REFUND)
+    assert (d.invalid, d.environment) == (True, "prod")
+    assert derive(sql_call("SELECT 1", environment="staging"), SQL).environment == "staging"
 
 
 def test_invalid_calls_get_unique_step_keys_per_run_step_and_tool():

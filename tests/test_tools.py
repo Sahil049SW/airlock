@@ -20,6 +20,7 @@ def tool(db):
 
 def run(tool, sql, params=None, **ctx):
     args = {"environment": "prod", "sql": sql, "params": params or {}}
+    ctx.setdefault("environment", "prod")
     return tool.run(args, idempotency_key="k", timeout_s=5, context=SqlContext(**ctx))
 
 
@@ -156,7 +157,8 @@ def test_sql_errors_become_tool_errors_and_leave_the_db_untouched(tool, db):
 
 def test_unknown_environment_and_missing_params_binding(tool):
     with pytest.raises(ToolError, match="unknown environment"):
-        tool.run({"environment": "mars", "sql": "SELECT 1", "params": {}}, idempotency_key="k", timeout_s=5)
+        tool.run({"sql": "SELECT 1", "params": {}}, idempotency_key="k", timeout_s=5,
+                 context=SqlContext(environment="mars"))
     with pytest.raises(ToolError):
         run(tool, "SELECT * FROM users WHERE id = :id")  # missing named parameter
 

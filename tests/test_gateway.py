@@ -6,7 +6,7 @@ import threading
 import pytest
 
 from src.canonical import step_key as compute_step_key
-from src.fakes import DEC_20_1000, FREEZE_END, FREEZE_START, ToolError, ToolTimeout
+from src.fakes import DEC_20_1000, FREEZE_END, FREEZE_START, ToolError, ToolTimeout, seed_app_db
 from src.gateway import Airlock
 from src.schema import connect
 from tests.conftest import make_world
@@ -148,6 +148,49 @@ def test_max_calls_per_run_counts_failed_calls_too(world):
     assert world.airlock.call(run_id, 2, "tickets.read", {"ticket_id": "TCK-404"}).outcome == "failed"
     r = world.airlock.call(run_id, 3, "tickets.read", {"ticket_id": "TCK-3001"})
     assert (r.outcome, r.reason_codes) == ("denied", ("max_calls_exceeded",))
+
+
+def test_unrouted_tool_cannot_skip_freeze_with_environment_arg(world):
+    run_id = start(world)
+    world.clock.set(FREEZE_START + 5)
+    world.airlock.freeze("prod", FREEZE_START, FREEZE_END, "holiday", "ops", tool_glob="payments.*")
+    r = world.airlock.call(run_id, 1, "payments.refund", {**REFUND, "environment": "staging"})
+    assert r.outcome == "denied"
+    assert "args_invalid" in r.reason_codes and "environment_frozen" in r.reason_codes
+    assert row_of(world, run_id, 1)["status"] == "denied"
+    assert world.provider.refund_count == 0
+
+
+def _add_staging_db(world, tmp_path):
+    staging = str(tmp_path / "staging.db")
+    seed_app_db(staging)
+    world.airlock.tools["sql.execute"].env_dbs["staging"] = staging
+    return staging
+
+
+def _order_amount(db, order_id="ORD-1001"):
+    return sqlite3.connect(db).execute("SELECT amount_cents FROM orders WHERE id = ?", (order_id,)).fetchone()[0]
+
+
+def test_sql_execute_uses_policy_default_environment_not_prod(world, tmp_path):
+    staging = _add_staging_db(world, tmp_path)
+    world.policy("sql.execute", default_environment="staging")
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "sql.execute", {
+        "sql": "UPDATE orders SET amount_cents = 1 WHERE id = :id", "params": {"id": "ORD-1001"}})
+    assert r.outcome == "succeeded"
+    assert _order_amount(staging) == 1
+    assert _order_amount(world.app_db) == 12900
+
+
+def test_sql_execute_explicit_environment_routes_to_staging(world, tmp_path):
+    staging = _add_staging_db(world, tmp_path)
+    run_id = start(world)
+    r = world.airlock.call(run_id, 1, "sql.execute", {
+        "environment": "staging", "sql": "UPDATE orders SET amount_cents = 1 WHERE id = :id", "params": {"id": "ORD-1001"}})
+    assert r.outcome == "succeeded"
+    assert _order_amount(staging) == 1
+    assert _order_amount(world.app_db) == 12900
 
 
 def test_freeze_glob_and_lift(world):
