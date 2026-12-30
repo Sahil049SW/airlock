@@ -425,7 +425,7 @@ class Airlock:
             result = self._dispatch(conn, row, policy, now, approval=approval)
             if result.outcome != "rejected":  # rejected = aborted_stale at dispatch time, already recorded
                 self._txn(conn, lambda: conn.execute(
-                    "UPDATE approval_queue SET status = 'executed', executed_at = ? WHERE approval_id = ?",
+                    "UPDATE approval_queue SET executed_at = ? WHERE approval_id = ? AND status = 'executed'",
                     (self.clock(), approval_id)))
             return result
         finally:
@@ -456,9 +456,17 @@ class Airlock:
         if deny or unapproved:
             return self._abort_stale_inline(conn, a, row, deny + unapproved, now)
 
-        # 4. awaiting_approval -> dispatched, in this same transaction
-        conn.execute("UPDATE run_ledger SET decision = 'allow', status = 'dispatched', attempts = attempts + 1,"
-                     " updated_at = ? WHERE entry_id = ?", (now, row["entry_id"]))
+        # 4. claim the approval and make awaiting_approval -> dispatched, in this same transaction
+        cur = conn.execute("UPDATE approval_queue SET status = 'executed'"
+                           " WHERE approval_id = ? AND status = 'approved'", (approval_id,))
+        if cur.rowcount != 1:
+            raise ValueError(f"approval {approval_id} is {a['status']}, only an approved approval can be executed")
+        cur = conn.execute("UPDATE run_ledger SET decision = 'allow', status = 'dispatched', attempts = attempts + 1,"
+                           " updated_at = ? WHERE entry_id = ? AND status = 'awaiting_approval'",
+                           (now, row["entry_id"]))
+        if cur.rowcount != 1:
+            raise ValueError(f"step {row['step_key']} is {row['status']}, only an awaiting_approval step can be"
+                             " executed")
         row = dict(conn.execute("SELECT * FROM run_ledger WHERE entry_id = ?", (row["entry_id"],)).fetchone())
         return row, policy, a
 

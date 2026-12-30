@@ -1,5 +1,6 @@
 import json
 import sqlite3
+import threading
 
 import pytest
 
@@ -53,6 +54,44 @@ def test_pending_to_approved_to_executed(world):
     assert again.outcome == "replayed"
     with pytest.raises(ValueError):
         world.airlock.execute_approved(r.approval_id)  # already executed
+
+
+def test_reset_approval_cannot_replay_an_executed_action(world):
+    r = tainted_refund(world)
+    world.airlock.approve(r.approval_id, "lead")
+    assert world.airlock.execute_approved(r.approval_id).outcome == "succeeded"
+    assert (world.provider.refund_count, world.provider.refunded_total("ORD-1002")) == (1, 1900)
+
+    conn = connect(world.airlock_db)
+    conn.execute("UPDATE approval_queue SET status = 'approved', executed_at = NULL WHERE approval_id = ?",
+                 (r.approval_id,))
+    conn.close()
+    with pytest.raises(ValueError):
+        world.airlock.execute_approved(r.approval_id)
+    assert (world.provider.refund_count, world.provider.refunded_total("ORD-1002")) == (1, 1900)
+
+
+def test_concurrent_execute_approved_dispatches_once(world):
+    r = tainted_refund(world)
+    world.airlock.approve(r.approval_id, "lead")
+    barrier = threading.Barrier(2)
+    results, errors = [], []
+
+    def worker():
+        barrier.wait(5)
+        try:
+            results.append(world.airlock.execute_approved(r.approval_id))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(10)
+    assert len(results) == 1 and results[0].outcome == "succeeded"
+    assert len(errors) == 1 and isinstance(errors[0], ValueError), errors
+    assert (world.provider.refund_count, world.provider.refunded_total("ORD-1002")) == (1, 1900)
 
 
 def test_execute_requires_an_approved_approval(world):
